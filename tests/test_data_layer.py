@@ -193,6 +193,10 @@ class AppTableTests(unittest.TestCase):
             "approver_source": "entra_id", "summary_json": "{\"confidence_pct\": 84}",
             "approved_at": "2026-10-19T02:29:25+00:00",
         },
+        "dt_issued_outputs": {
+            "output_id": "o-1", "kind": "basis", "payload_json": "{\"source\": \"llm\"}",
+            "issued_at": "2026-10-19T02:29:25+00:00",
+        },
     }
 
     def test_every_app_table_round_trips_on_the_local_backends(self) -> None:

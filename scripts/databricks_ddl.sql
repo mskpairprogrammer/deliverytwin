@@ -181,6 +181,16 @@ CREATE TABLE IF NOT EXISTS dpm_dev.mlops.dt_approvals (
 USING DELTA
 COMMENT 'Who approved each COMMIT baseline and applied each INTERVENE plan, and what they approved.';
 
+CREATE TABLE IF NOT EXISTS dpm_dev.mlops.dt_issued_outputs (
+  output_id STRING NOT NULL,
+  kind STRING,
+  payload_json STRING,
+  issued_at TIMESTAMP,
+  PRIMARY KEY (output_id)
+)
+USING DELTA
+COMMENT 'Server copies of forecasts, questions, predictions and reviews shown to a person; approvals use them.';
+
 CREATE TABLE IF NOT EXISTS dpm_dev.mlops.dt_source_systems (
     source_key STRING PRIMARY KEY,
     display_name STRING NOT NULL,

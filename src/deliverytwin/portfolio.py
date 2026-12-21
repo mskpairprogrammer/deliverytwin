@@ -201,12 +201,16 @@ def _rate() -> float:
     return blended_rate()
 
 
-def option_confidence(base_without_preemption: float, plan: dict[str, Any]) -> int:
-    value = (
+def uncapped_option_confidence(base_without_preemption: float, plan: dict[str, Any]) -> float:
+    """An option's on-time % before the 5-95% bound, which projected slip is read from."""
+    return (
         base_without_preemption - POINTS_PER_PREEMPTED_HOUR * plan["residual_hours"]
         - POINTS_PER_DEFERRED_HOUR * plan["deferred_hours"]
     )
-    return round(max(5, min(95, value)))
+
+
+def option_confidence(base_without_preemption: float, plan: dict[str, Any]) -> int:
+    return round(max(5, min(95, uncapped_option_confidence(base_without_preemption, plan))))
 
 
 def donor_impact(borrowed_fte: float) -> dict[str, Any] | None:
@@ -235,6 +239,7 @@ TITLES = {
 def build_option(report: dict[str, Any], kind: str, plan: dict[str, Any], base_without_preemption: float) -> dict[str, Any]:
     """One portfolio scenario from its plan: confidence, cost, donor impact, trade-offs and risks."""
     from .recovery import cost_impact
+    from .workflow import slip_days
 
     signals, target = report["signals"], report["initiative"]["target_end"]
     confidence = option_confidence(base_without_preemption, plan)
@@ -261,6 +266,7 @@ def build_option(report: dict[str, Any], kind: str, plan: dict[str, Any], base_w
         "allocated_fte": signals["allocated_fte"], "target_date": target,
         "incremental_cost_k": cost_k, "cost_impact": impact,
         "predicted_on_time_pct": confidence, "model_check_pct": confidence,
+        "model_slip_days": slip_days(uncapped_option_confidence(base_without_preemption, plan)),
         "levers": plan, "donor_impact": donor, "trade_offs": trade_offs, "risks": risks,
         "composed": kind == "hybrid_replan",
     }

@@ -27,6 +27,18 @@ FORECAST_PENALTIES = (
     ("portfolio_preemption", "P0 portfolio preemption", "portfolio_preempted_hours", 0.12, "hours", "planview"),
 )
 SLIP_DAYS_PER_POINT = 0.45
+MIN_ON_TIME_PCT, MAX_ON_TIME_PCT = 5, 95
+
+
+def slip_days(uncapped_on_time_pct: float) -> int:
+    """Projected slip days from an on-time % that is not capped at 95%.
+
+    The on-time % shown is bounded to 5-95%, so reading slip from the shown figure leaves every plan with at least
+    (100 - 95) x 0.45 = 2 days. Slip is read from the uncapped figure instead (floored at 5%, capped at 100%), so a
+    plan the model rates at or above 100% shows no slip while every figure below the cap is unchanged.
+    """
+    pct = max(MIN_ON_TIME_PCT, min(100.0, uncapped_on_time_pct))
+    return round(max(0.0, (100 - pct) * SLIP_DAYS_PER_POINT))
 
 
 def forecast_confidence(baseline_pct: float, signals: dict[str, Any]) -> float:
@@ -42,11 +54,9 @@ def _stage_result(stage: str, report: dict[str, Any]) -> dict[str, Any]:
     signals = report["signals"]
     simulation = report.get("simulation", {})
     sprint_number = simulation.get("sprints_advanced", 4)
-    on_time_pct = round(max(
-        5,
-        min(95, forecast_confidence(initiative["initial_confidence_pct"], signals)),
-    ))
-    projected_slip_days = round(max(0, (100 - on_time_pct) * SLIP_DAYS_PER_POINT))
+    uncapped_pct = forecast_confidence(initiative["initial_confidence_pct"], signals)
+    on_time_pct = round(max(MIN_ON_TIME_PCT, min(MAX_ON_TIME_PCT, uncapped_pct)))
+    projected_slip_days = slip_days(uncapped_pct)
 
     if stage == "shape":
         return {
@@ -79,6 +89,10 @@ def _stage_result(stage: str, report: dict[str, Any]) -> dict[str, Any]:
                 else "managed"
             ),
             "unplanned_story_points": signals["unplanned_story_points"],
+            "sprint_unplanned_story_points": signals.get(
+                "sprint_unplanned_story_points", signals["unplanned_story_points"]
+            ),
+            "burn_up": report.get("burn_up"),
             "production_support_hours_per_week": signals[
                 "lead_production_support_hours_per_week"
             ],

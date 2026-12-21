@@ -965,7 +965,7 @@
 
     let actAnalysis = null;
     let actLoading = false;
-    let actLastPrediction = null;
+    let actLastPredictionId = null;
     const ACT_STORE = "deliverytwin.act.v1";
     function setActSync(actions, kicker) {
       byId("act-sync-milestone").textContent = actions.milestone;
@@ -978,7 +978,8 @@
       const root = byId("act-what-if-results");
       const updates = scenario.target_updates || [];
       const prediction = scenario.prediction || null;
-      actLastPrediction = persisted ? null : prediction;
+      // Applying sends back only the id of the server's stored prediction, never the figures themselves.
+      actLastPredictionId = persisted ? null : (scenario.prediction_id || null);
       const adoUpdate = updates.find((update) => update.source_key === "azure_devops")?.payload || {};
       const deferredPoints = adoUpdate.deferred_scope_points ?? scenario.deferred_scope_points ?? 0;
       const remainingPoints = adoUpdate.remaining_unplanned_scope_points ?? scenario.remaining_unplanned_scope_points ?? 0;
@@ -1346,16 +1347,11 @@
       byId("act-cost").value = scenario.incremental_cost_k;
       byId("act-scope-defer").value = scenario.scope_defer_pct;
       byId("act-scope-defer-value").textContent = `${scenario.scope_defer_pct}%`;
-      const prediction = {
-        predicted_on_time_pct: scenario.predicted_on_time_pct, predicted_slip_days: scenario.predicted_slip_days,
-        commentary: scenario.commentary, trade_offs: scenario.trade_offs, risks: scenario.risks,
-        actions: scenario.actions, source: actAnalysis.source, model: actAnalysis.model,
-      };
-      submitActScenario("/api/act/what-if", button, prediction);
+      submitActScenario("/api/act/what-if", button, scenario.prediction_id || null);
       byId("act-what-if-results").scrollIntoView({ behavior: "smooth", block: "nearest" });
     }
 
-    async function submitActScenario(path, button, reuse = null) {
+    async function submitActScenario(path, button, reusePredictionId = null) {
       button.disabled = true;
       let persisted = false;
       byId("act-scenario-status").textContent = "";
@@ -1372,8 +1368,8 @@
       };
       if (actPortfolioOption) body.portfolio_option = actPortfolioOption;
       if (actPortfolioOption === "custom") body.portfolio_levers = isPortfolioMode() ? portfolioLeversFromForm() : actPortfolioLevers;
-      const echoed = reuse || (path === "/api/act/apply" ? actLastPrediction : null);
-      if (echoed) body.prediction = echoed;
+      const echoed = reusePredictionId || (path === "/api/act/apply" ? actLastPredictionId : null);
+      if (echoed) body.prediction_id = echoed;
       byId("act-scenario-status").textContent = echoed ? "Applying…"
         : isPortfolioMode() ? "Scoring your plan…" : "Asking the AI to predict this scenario…";
       try {
@@ -2315,6 +2311,9 @@
       if (code === "number_check") {
         return `The AI answered, but it wrote numbers that are not in the computed results. Showing ${fallback} instead.`;
       }
+      if (code === "out_of_bounds") {
+        return `The AI answered, but its figures were too far from the capacity model (${reason.detail || "outside the allowed range"}). Showing ${fallback} instead.`;
+      }
       return `No AI model is configured (set FOUNDRY_PROJECT_ENDPOINT and FOUNDRY_MODEL, or OPENAI_API_KEY for local runs, and restart). Showing ${fallback} instead.`;
     }
     function sourceBadge(source) {
@@ -2532,7 +2531,7 @@
     async function recalculateCommitment(adjustments) {
       intake.result = await intakePost("/api/intake/evaluate", {
         text: intake.text, answers: intake.result.answers, documents: docsPayload(), adjustments,
-        questions: intake.analysis.clarifications, basis: intake.result.basis,
+        questions_id: intake.analysis.questions_id, basis_id: intake.result.basis_id,
       });
       renderCommitment(intake.result);
       intake.approved = false;
@@ -2548,7 +2547,7 @@
       const c = intake.result.commitment;
       return {
         text: intake.text, answers: intake.result.answers, documents: docsPayload(),
-        questions: intake.analysis.clarifications, basis: intake.result.basis,
+        questions_id: intake.analysis.questions_id, basis_id: intake.result.basis_id,
         adjustments: { allocated_fte: c.allocated_fte, target_date: c.target_date, scope_change_pct: c.scope_change_pct },
       };
     }
@@ -2865,7 +2864,7 @@
     }
     async function downloadPack(kind) {
       try {
-        const pack = await intakePost("/api/commit/pack", { review: lastReview });
+        const pack = await intakePost("/api/commit/pack", lastReview && lastReview.review_id ? { review_id: lastReview.review_id } : {});
         if (kind === "rest") {
           downloadFile(pack.ado_rest_filename, JSON.stringify(pack.ado_rest, null, 2), "application/json");
           showExport([el("div", "", `Downloaded ${pack.ado_rest_filename}: Azure DevOps REST requests, not sent anywhere. Replace {organization} and {project} before use.`)]);
@@ -3105,7 +3104,7 @@
     async function runEstimate() {
       intake.result = await intakePost("/api/intake/estimate", {
         text: intake.text, answers: selectedAnswers(), documents: docsPayload(),
-        questions: intake.analysis.clarifications,
+        questions_id: intake.analysis.questions_id,
       });
       renderEvidence(intake.result);
       renderPrediction(intake.result);
@@ -3204,7 +3203,7 @@
     byId("intake-approve").addEventListener("click", (event) => intakeRun(event.currentTarget, async () => {
       const approved = await intakePost("/api/intake/approve", {
         text: intake.text, answers: intake.result.answers, documents: docsPayload(),
-        questions: intake.analysis.clarifications, basis: intake.result.basis,
+        questions_id: intake.analysis.questions_id, basis_id: intake.result.basis_id,
         adjustments: {
           allocated_fte: intake.result.commitment.allocated_fte,
           target_date: intake.result.commitment.target_date,

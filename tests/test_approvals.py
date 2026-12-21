@@ -117,7 +117,7 @@ class ApprovalEndpointTests(unittest.TestCase):
         port = self.serve()
         with patch("deliverytwin.intake.openai_configured", return_value=False):
             analysis = self.post(port, "/api/intake/analyze", {"text": REQUEST}, {})
-        body = {"text": REQUEST, "questions": analysis["clarifications"],
+        body = {"text": REQUEST, "questions_id": analysis["questions_id"],
                 "answers": {item["id"]: item["suggested"] for item in analysis["clarifications"]}}
         with patch.dict(os.environ, APP_SERVICE):
             signed_in = self.post(port, "/api/intake/approve", body, {PRINCIPAL_HEADER: PAT["name"]})

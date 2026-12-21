@@ -172,6 +172,12 @@ APP_TABLES: dict[str, Table] = {
             ("approval_id",),
             "Who approved each COMMIT baseline and applied each INTERVENE plan, and what they approved.",
         ),
+        Table(
+            "dt_issued_outputs",
+            _cols("output_id:string kind:string payload_json:string issued_at:timestamp"),
+            ("output_id",),
+            "Server copies of forecasts, questions, predictions and reviews shown to a person; approvals use them.",
+        ),
     )
 }
 ALL_TABLES: dict[str, Table] = {**TABLES, **APP_TABLES}

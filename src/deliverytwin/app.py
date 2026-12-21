@@ -24,6 +24,7 @@ from .extras import (
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 DASHBOARD_PATH = Path(__file__).with_name("dashboard.html")
 INITIATIVE_ID = "autopay-modernization"
+DONE_WORK_ITEM_STATES = ("done", "closed", "resolved", "completed")
 SOURCE_SYSTEMS = {
     "planview": ("Planview", ("dt_planview_projects", "dt_planview_milestones", "dt_planview_resource_assignments")),
     "azure_devops": ("Azure DevOps", ("dt_ado_projects", "dt_ado_sprints", "dt_ado_work_items")),
@@ -352,8 +353,13 @@ def _seed_simulated_sprints(
     if scenario == IMPORT_SCENARIO:
         return
 
+    # A scenario gives the unplanned scope open at each sprint; each sprint adds only the items that are new since
+    # the one before, and they stay open (carried forward) until delivered, as they would in Azure DevOps.
+    open_before = 0
     for sprint_number in range(1, sprints + 1):
         signals = effective_signals(scenario, sprint_number, events)
+        new_items = range(open_before + 1, max(open_before, signals.unplanned_items) + 1)
+        open_before = max(open_before, signals.unplanned_items)
         sprint_start = start + timedelta(days=(sprint_number - 1) * SPRINT_DAYS)
         sprint_end = start + timedelta(days=sprint_number * SPRINT_DAYS)
         sprint_id = f"ADO-SIM-SPRINT-{sprint_number:03d}"
@@ -374,8 +380,8 @@ def _seed_simulated_sprints(
                 [
                     (f"ADO-SIM-WI-{sprint_number:03d}-{index:03d}", "ADO-AUTO", sprint_id,
                      f"Sprint {sprint_number} customer profile work item {index}",
-                     "User Story", "Done" if sprint_number < sprints else "New", 4, 1)
-                    for index in range(1, signals.unplanned_items + 1)
+                     "User Story", "Active" if sprint_number < sprints else "New", 4, 1)
+                    for index in new_items
                 ],
                 ("project_external_id", "sprint_external_id", "title", "work_item_type",
                  "state", "story_points", "is_unplanned"),
@@ -566,6 +572,27 @@ def clear_demo_data(connection: Connection) -> int:
     return connection.local.clear_all()
 
 
+def burn_up(total_points: float, done_points: float, planned_start: object, target_end: object,
+            as_of: date) -> dict[str, Any] | None:
+    """Planned work done to date against the share of the plan's time that has passed.
+
+    Built from the planned (not unplanned) Azure DevOps work items. None when no planned items are loaded, as in the
+    synthetic scenarios, so nothing is invented. It is reported beside the forecast and is not yet part of the
+    on-time %: that needs a weight calibrated on real burn-up data.
+    """
+    if not total_points or not planned_start or not target_end:
+        return None
+    start, end = date.fromisoformat(str(planned_start)[:10]), date.fromisoformat(str(target_end)[:10])
+    span = max(1, (end - start).days)
+    elapsed_pct = round(min(100.0, max(0.0, (as_of - start).days / span * 100)), 1)
+    done_pct = round(done_points / total_points * 100, 1)
+    return {
+        "planned_points": round(total_points, 1), "done_points": round(done_points, 1),
+        "remaining_points": round(total_points - done_points, 1), "done_pct": done_pct,
+        "time_elapsed_pct": elapsed_pct, "behind_pct": round(max(0.0, elapsed_pct - done_pct), 1),
+    }
+
+
 def build_report(connection: Connection, as_of: date | None = None) -> dict[str, Any]:
     """Aggregate the synthetic source records into a transparent cross-system signal report."""
     simulation = simulation_state(connection)
@@ -575,12 +602,15 @@ def build_report(connection: Connection, as_of: date | None = None) -> dict[str,
     if simulation:
         sprint_number = simulation["sprints_advanced"]
         sprint_id = f"ADO-SIM-SPRINT-{sprint_number:03d}"
+        # Scope added in any sprint so far still counts while it is open, not only this sprint's items.
+        sprint_ids = [f"ADO-SIM-SPRINT-{number:03d}" for number in range(1, sprint_number + 1)]
         sprint_start = (
             date.fromisoformat(simulation["started_on"])
             + timedelta(days=(sprint_number - 1) * simulation["sprint_days"])
         )
     else:
         sprint_id = "ADO-SPRINT-DEMO"
+        sprint_ids = [sprint_id]
         sprint_start = None
     initiative = connection.execute(
         "SELECT * FROM dt_delivery_initiatives WHERE id = ?", (INITIATIVE_ID,)
@@ -595,14 +625,32 @@ def build_report(connection: Connection, as_of: date | None = None) -> dict[str,
         """,
         (INITIATIVE_ID,),
     ).fetchone()
+    sprint_placeholders = ", ".join("?" for _ in sprint_ids)
+    done_states = ", ".join("?" for _ in DONE_WORK_ITEM_STATES)
     scope = connection.execute(
-        """
-        SELECT COUNT(*) AS item_count, COALESCE(SUM(story_points), 0) AS story_points
+        f"""
+        SELECT COUNT(*) AS item_count, COALESCE(SUM(story_points), 0) AS story_points,
+               COALESCE(SUM(CASE WHEN wi.sprint_external_id = ? THEN 1 ELSE 0 END), 0) AS sprint_item_count,
+               COALESCE(SUM(CASE WHEN wi.sprint_external_id = ? THEN story_points ELSE 0 END), 0)
+                   AS sprint_story_points
         FROM dt_ado_work_items AS wi
         JOIN dt_ado_projects AS p ON p.external_id = wi.project_external_id
-        WHERE p.initiative_id = ? AND wi.is_unplanned = 1 AND wi.sprint_external_id = ?
+        WHERE p.initiative_id = ? AND wi.is_unplanned = 1
+          AND wi.sprint_external_id IN ({sprint_placeholders})
+          AND LOWER(wi.state) NOT IN ({done_states})
         """,
-        (INITIATIVE_ID, sprint_id),
+        (sprint_id, sprint_id, INITIATIVE_ID, *sprint_ids, *DONE_WORK_ITEM_STATES),
+    ).fetchone()
+    planned = connection.execute(
+        f"""
+        SELECT COALESCE(SUM(story_points), 0) AS total_points,
+               COALESCE(SUM(CASE WHEN LOWER(wi.state) IN ({done_states}) THEN story_points ELSE 0 END), 0)
+                   AS done_points
+        FROM dt_ado_work_items AS wi
+        JOIN dt_ado_projects AS p ON p.external_id = wi.project_external_id
+        WHERE p.initiative_id = ? AND wi.is_unplanned = 0 AND LOWER(wi.state) <> 'removed'
+        """,
+        (*DONE_WORK_ITEM_STATES, INITIATIVE_ID),
     ).fetchone()
     support = connection.execute(
         """
@@ -674,6 +722,8 @@ def build_report(connection: Connection, as_of: date | None = None) -> dict[str,
         "capacity_fte": plan["capacity_fte"] if plan else 0,
         "unplanned_work_item_count": scope["item_count"],
         "unplanned_story_points": scope["story_points"],
+        "sprint_unplanned_work_item_count": scope["sprint_item_count"],
+        "sprint_unplanned_story_points": scope["sprint_story_points"],
         "lead_production_support_hours_per_week": support["hours"],
         "lead_approved_pto_hours": pto["hours"],
         "portfolio_preempted_hours": 0,
@@ -737,6 +787,10 @@ def build_report(connection: Connection, as_of: date | None = None) -> dict[str,
     ]
     return {
         "as_of": report_date.isoformat(),
+        "burn_up": burn_up(
+            planned["total_points"], planned["done_points"], initiative["planned_start"],
+            initiative["target_end"], report_date,
+        ),
         "initiative": {
             "id": initiative["id"],
             "name": initiative["name"],
@@ -1054,6 +1108,7 @@ def serve_dashboard(
                 analyze_intake, approve_baseline, estimate_intake, evaluate_intake,
                 forecast_from_history, simulate_rom,
             )
+            from .issued import from_request, issue
 
             try:
                 with connect(database) as connection:
@@ -1064,22 +1119,28 @@ def serve_dashboard(
                         "AND EXISTS(SELECT 1 FROM dt_planview_projects)"
                     ).fetchone()[0]:
                         seed_demo(connection)
+                    # The question set and the forecast basis come from the server's own copies, found by the id it
+                    # returned; a question set or basis echoed by the browser is refused.
+                    questions, questions_id = from_request(connection, payload, "questions")
+                    basis, basis_id = from_request(connection, payload, "basis")
                     if route == "/api/intake/analyze":
                         result = analyze_intake(connection, payload.get("text"), payload.get("documents"))
+                        result["questions_id"] = issue(connection, "questions", result["clarifications"])
                     elif route == "/api/intake/forecast":
                         result = forecast_from_history(
                             connection, payload.get("text"), payload.get("answers"),
-                            documents=payload.get("documents"), questions=payload.get("questions"),
+                            documents=payload.get("documents"), questions=questions,
                         )
                     elif route == "/api/intake/estimate":
                         result = estimate_intake(
                             connection, payload.get("text"), payload.get("answers"),
-                            documents=payload.get("documents"), questions=payload.get("questions"),
+                            documents=payload.get("documents"), questions=questions,
                         )
+                        basis_id = issue(connection, "basis", result["basis"]) if result["basis"] else None
                     elif route == "/api/intake/what-if":
                         evaluation = evaluate_intake(
                             connection, payload.get("text"), payload.get("answers"),
-                            documents=payload.get("documents"), questions=payload.get("questions"),
+                            documents=payload.get("documents"), questions=questions,
                         )
                         commitment = evaluation["commitment"]
                         available_hours = (
@@ -1100,9 +1161,10 @@ def serve_dashboard(
                         evaluation = evaluate_intake(
                             connection, payload.get("text"), payload.get("answers"),
                             documents=payload.get("documents"), adjustments=payload.get("adjustments"),
-                            questions=payload.get("questions"), basis=payload.get("basis"),
+                            questions=questions, basis=basis,
                         )
                         result = challenge_commitment(connection, evaluation)
+                        result["review_id"] = issue(connection, "review", result)
                     elif route == "/api/intake/ask":
                         from .commit_ai import ask_whatif
 
@@ -1111,7 +1173,7 @@ def serve_dashboard(
                             lambda adjustments: evaluate_intake(
                                 connection, payload.get("text"), payload.get("answers"),
                                 documents=payload.get("documents"), adjustments=adjustments,
-                                questions=payload.get("questions"), basis=payload.get("basis"),
+                                questions=questions, basis=basis,
                             ),
                             payload.get("adjustments") or {},
                         )
@@ -1120,16 +1182,20 @@ def serve_dashboard(
                             connection, payload.get("text"), payload.get("answers"),
                             documents=payload.get("documents"),
                             adjustments=payload.get("adjustments"),
-                            questions=payload.get("questions"), basis=payload.get("basis"),
+                            questions=questions, basis=basis,
                         )
                     else:
                         result = approve_baseline(
                             connection, payload.get("text"), payload.get("answers"),
                             documents=payload.get("documents"),
                             adjustments=payload.get("adjustments"),
-                            questions=payload.get("questions"), basis=payload.get("basis"),
+                            questions=questions, basis=basis,
                             approver=approver_from_headers(self.headers),
                         )
+                    if basis_id and "basis" in result:
+                        result["basis_id"] = basis_id
+                    if questions_id and route != "/api/intake/analyze":
+                        result["questions_id"] = questions_id
                     event = {
                         "/api/intake/analyze": "started",
                         "/api/intake/evaluate": "rom_ready",
@@ -1306,7 +1372,10 @@ def serve_dashboard(
                 self.send_json(200, result)
                 return
             if route in ACT_POST_ROUTES:
-                from .recovery import analyze_intervention, predict_scenario, tune_scenario
+                from .issued import from_request, issue
+                from .recovery import (
+                    SCENARIO_LEVERS, analyze_intervention, predict_scenario, prediction_record, tune_scenario,
+                )
 
                 try:
                     with connect(database) as connection:
@@ -1330,14 +1399,32 @@ def serve_dashboard(
                         ]
                         if route == "/api/act/analyze":
                             result = analyze_intervention(report, late)
+                            # Each scenario's prediction is kept server-side; previewing or applying it sends back
+                            # only this id, so the figures shown are the ones applied and labeled as the AI's.
+                            for scenario in result["scenarios"]:
+                                scenario["prediction_id"] = issue(connection, "prediction", {
+                                    "levers": {key: scenario[key] for key in SCENARIO_LEVERS},
+                                    "prediction": {
+                                        **{key: scenario[key] for key in (
+                                            "predicted_on_time_pct", "predicted_slip_days", "commentary",
+                                            "trade_offs", "risks", "actions",
+                                        )},
+                                        "source": result["source"], "model": result["model"],
+                                        "fallback_reason": result["fallback_reason"],
+                                    },
+                                })
                         elif route == "/api/act/tune":
                             result = tune_scenario(report, payload, late)
                         else:
-                            result = predict_scenario(report, payload, late)
+                            stored, _prediction_id = from_request(connection, payload, "prediction")
+                            result = predict_scenario(report, payload, late, stored)
                             if route == "/api/act/apply":
                                 result = save_recovery_scenario(
                                     connection, result, approver_from_headers(self.headers),
                                 )
+                        if route != "/api/act/analyze" and result.get("prediction") \
+                                and result.get("status") != "simulated_updates_persisted":
+                            result["prediction_id"] = issue(connection, "prediction", prediction_record(result))
                 except BaselineRequiredError as error:
                     self.send_json(409, {"error": str(error)})
                     return

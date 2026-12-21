@@ -59,7 +59,9 @@ The commitment is **feasible** only when required FTE ≤ allocated FTE; an infe
 challenge reviews the plan before approval but cannot call an infeasible plan ready.
 
 **Approval** stores the baseline and records who approved it in `dt_approvals`: on Azure App Service the signed-in
-Entra ID user, locally "Local user (no sign-in)".
+Entra ID user, locally "Local user (no sign-in)". The question set, the effort forecast and the pre-commit review are
+kept server-side in `dt_issued_outputs` when they are produced; the browser sends back only their ids, so an
+approval, and the decision pack, always use the server's copy and never a value edited in the browser.
 
 ## 3. TRACK: what moved the forecast
 
@@ -68,14 +70,20 @@ Each sprint, the forecast is the approved baseline confidence minus a penalty pe
 | Signal | Source | Points lost per unit |
 |---|---|---|
 | Lead's production support | UKG Pro WFM | 0.8 per h/week |
-| Unplanned scope | Azure DevOps | 0.2 per story point |
+| Unplanned scope (open, from any sprint so far) | Azure DevOps | 0.2 per story point |
 | Blocking change open | ServiceNow | 0.6 per day |
 | Approved time off | UKG Pro WFM | 0.1 per hour |
 | Priority-1 incidents | ServiceNow | 2 per open incident |
 | P0 portfolio preemption | Planview | 0.12 per preempted hour |
 
-Projected slip = (100 − on-time %) × 0.45 days. The variance view splits the drop across these same signals, so
-the explanation always adds up to the forecast.
+Projected slip = (100 − on-time %) × 0.45 days, read from the on-time % before the 95% cap so a plan the model
+rates above the cap shows no slip rather than a fixed 2 days. The variance view splits the drop across these same
+signals, so the explanation always adds up to the forecast.
+
+Unplanned scope counts every open unplanned item from the current or an earlier sprint, so scope added in Sprint 3
+still weighs on Sprint 4 until it is delivered. When planned work items are loaded, TRACK also reports a burn-up:
+planned points done against the share of the plan's time that has passed. The burn-up is shown beside the forecast
+and is not yet part of the on-time %.
 
 Demo, after two healthy sprints: 2 h/week support (−1.6) and 4 unplanned points (−0.8) take the 84.8% baseline to
 82.4, shown as **82%**, with 8 projected slip days.
@@ -101,7 +109,7 @@ Borrowed FTE come from the P3 project PRJ-024 at 160 h each; contractor backfill
 | Cross-portfolio reallocation | borrow 2.0 FTE (320 h) | 80 | 82.4 − 0.12 × 80 = 73% | $0 |
 | Backfill preempted FTE | backfill 2.5 FTE (320 h effective) | 80 | 73% | +$60,000 |
 
-Options rank by on-time %, then lower cost, then earlier finish. A person applies one; the choice and its approver
+Options rank by the model's on-time %, then lower cost, then earlier finish. A person applies one; the choice and its approver
 are recorded in `dt_approvals`.
 
 **Tune.** *"No extra budget"* lets the AI propose new levers; code scores each proposal and feeds the score back.
@@ -109,9 +117,12 @@ Result: borrow 2.0 FTE, defer 80 h, no contractors → 82.4 − 0.02 × 80 = **8
 deterministic search finds the cheapest lever mix that meets the target.
 
 **Without a P0**, a what-if moves FTE, the target date, deferred scope and budget. Code rates it with a
-capacity-versus-load model: capacity ratio = (FTE ÷ current FTE) × (days to new date ÷ days to current date) ÷
-remaining load (each deferred story point removes 0.5%), moved on the log-odds scale with sensitivity 3. Here the AI
+capacity-versus-load model: capacity ratio = (FTE ÷ current FTE) × (days to new date ÷ days to current date, at
+least 14) ÷ remaining load (each deferred story point removes 0.5%), moved on the log-odds scale with sensitivity 3.
+The 14-day floor keeps a target that is days away, or already passed, from turning any new date into 95%. Here the AI
 may also predict the on-time %; the dashboard shows that prediction with the model's figure next to it as a check.
+An AI figure more than 15 points (or the matching 7 slip days) from the model is rejected, and ranking always uses
+the model's figure. Applying a scenario sends back only the id of the server's stored prediction.
 
 ## The AI checks
 
@@ -122,7 +133,7 @@ may also predict the on-time %; the dashboard shows that prediction with the mod
 | Source quotes | Each quote must appear word for word in the request or the named document | Relabeled "AI inference", with the reason |
 | COMMIT challenge | Verdict allowed (never "ready" when infeasible); **number check** | Rules-based review |
 | TRACK briefing | Explains every driver; **number check** | Computed briefing |
-| INTERVENE scenarios and predictions | Levers within capacity, date, scope and budget limits; **number check** | Scenario dropped, or rules-based options |
+| INTERVENE scenarios and predictions | Levers within capacity, date, scope and budget limits; on-time within 15 points of the model; **number check** | Scenario dropped, or rules-based options |
 
 **Number check:** every number the AI writes must appear in the figures it was given, as given, whole or to one
 decimal. Dates, list lengths and the size of a change also count, so "down 50 points" or "slip grew by 16 days"

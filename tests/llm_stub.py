@@ -158,18 +158,28 @@ class ScriptedLLM:
         if not analysis:
             if self.recovery == "invalid":
                 return json.dumps({"predicted_on_time_pct": 400})
+            if self.recovery == "overconfident":
+                return json.dumps({
+                    "predicted_on_time_pct": 95, "predicted_slip_days": 0,
+                    "commentary": "This plan will certainly land.", "trade_offs": [], "risks": [],
+                    "actions": actions,
+                })
+            # Like a model that agrees with the capacity check within a few points (it is bounded to 15).
+            pct = min(100, round(payload["rules_check_pct"]) + 4)
             return json.dumps({
-                "predicted_on_time_pct": 66, "predicted_slip_days": 11,
+                "predicted_on_time_pct": pct, "predicted_slip_days": round((100 - pct) * 0.45),
                 "commentary": "Extra capacity helps but the CAB blocker still gates the work.",
                 "trade_offs": ["Higher burn rate"], "risks": ["Onboarding delay"], "actions": actions,
             })
         context = payload
+        base = context["current_forecast"]["on_time_pct"]
         alloc, cap = context["signals"]["allocated_fte"], context["signals"]["capacity_fte"]
         target = context["initiative"]["current_target_date"]
         year, month, day = (int(part) for part in target.split("-"))
         later = f"{year + 1}-{month:02d}-{min(day, 28):02d}"
 
-        def scenario(identifier, fte, date, scope, cost, pct, slip):
+        def scenario(identifier, fte, date, scope, cost, pct):
+            slip = round((100 - pct) * 0.45)
             return {
                 "id": identifier, "title": identifier.replace("_", " ").title(),
                 "summary": f"Scenario {identifier}.", "allocated_fte": fte, "target_date": date,
@@ -179,14 +189,18 @@ class ScriptedLLM:
             }
 
         scenarios = [
-            scenario("add_contractors", min(cap, alloc + 1.5), target, 0, 118, 71, 9),
-            scenario("phase_scope", alloc, target, 40, 0, 78, 5),
-            scenario("extend_date", alloc, later, 0, 0, 83, 0),
+            # On-time figures a model might give: near the capacity check, and never more than 15 points from it.
+            scenario("add_contractors", min(cap, alloc + 1.5), target, 0, 118, min(95, base + 10)),
+            scenario("phase_scope", alloc, target, 40, 0, min(95, base + 8)),
+            scenario("extend_date", alloc, later, 0, 0, 90),
         ]
         if self.recovery == "invalid":
             scenarios[1]["allocated_fte"] = cap + 10  # the recommended scenario is out of bounds
         if self.recovery == "one_bad":
             scenarios[0]["allocated_fte"] = cap + 10
+        if self.recovery == "overconfident":
+            scenarios[0]["predicted_on_time_pct"] = 95  # far above the capacity check for 1.5 more FTE
+            scenarios[0]["predicted_slip_days"] = 2
         return json.dumps({
             "diagnosis": "Capacity is draining into production support while scope grows.",
             "recommended": "phase_scope", "scenarios": scenarios,

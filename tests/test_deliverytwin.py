@@ -670,7 +670,8 @@ class DeliveryTwinTests(unittest.TestCase):
             "SELECT COUNT(*) FROM dt_ado_work_items WHERE external_id LIKE 'ADO-SIM-WI-%'"
         ).fetchone()[0]
         self.assertEqual(sprint_count, 5)
-        self.assertEqual(item_count, 60)
+        # Each sprint adds only its new unplanned items (4 a sprint); earlier ones stay open and carried forward.
+        self.assertEqual(item_count, 20)
 
         report = build_workflow_report(self.connection)
         self.assertEqual(report["signals"]["unplanned_work_item_count"], 20)
