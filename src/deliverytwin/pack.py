@@ -1,7 +1,8 @@
 """A shareable decision pack for the latest approved baseline.
 
 The pack is plain Markdown built from stored, server-computed facts. An optional AI review that the
-person saw on screen can be included; it is validated, labeled with its source, and never changes a number.
+person saw on screen can be included: the server's own stored copy (the browser sends only its id), validated,
+labeled with its source, and it never changes a number.
 """
 from __future__ import annotations
 

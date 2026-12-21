@@ -16,6 +16,7 @@ from .schema import ALL_TABLES
 
 INTAKE_EVENTS = ("started", "rom_ready", "approved")
 APPROVAL_STAGES = ("commit", "intervene")
+ISSUED_KINDS = ("questions", "basis", "prediction", "review")
 
 
 def _text(value: Any) -> Any:
@@ -278,6 +279,41 @@ class TrackSnapshotRepository:
         return [
             {**row, "as_of": _text(row["as_of"]), "captured_at": _text(row["captured_at"])} for row in rows
         ]
+
+    def clear(self) -> None:
+        self.db.clear_table(self.TABLE)
+
+
+class IssuedOutputRepository:
+    """What the server computed and showed a person (a forecast basis, a question set, a prediction, a review).
+
+    The browser sends back only the id, and approvals read the stored copy, so a value edited in the browser
+    can never be approved or recorded as the AI's.
+    """
+
+    TABLE = "dt_issued_outputs"
+
+    def __init__(self, db: Database) -> None:
+        self.db = db
+        db.create_tables(names=(self.TABLE,))
+
+    def issue(self, kind: str, payload: Any) -> str:
+        if kind not in ISSUED_KINDS:
+            raise ValueError(f"Unsupported issued output: {kind}.")
+        output_id = str(uuid.uuid4())
+        self.db.upsert(self.TABLE, [{
+            "output_id": output_id, "kind": kind, "payload_json": json.dumps(payload, default=str),
+            "issued_at": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+        }])
+        return output_id
+
+    def get(self, kind: str, output_id: str) -> Any:
+        """The stored payload, or None when there is no output of that kind with that id."""
+        rows = self.db.query(
+            f"SELECT payload_json FROM {self.db.table(self.TABLE)} WHERE output_id = ? AND kind = ?",
+            [output_id, kind],
+        )
+        return json.loads(rows[0]["payload_json"]) if rows else None
 
     def clear(self) -> None:
         self.db.clear_table(self.TABLE)

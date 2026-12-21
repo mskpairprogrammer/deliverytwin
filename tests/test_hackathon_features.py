@@ -186,12 +186,25 @@ class CostImpactTests(unittest.TestCase):
 
     def test_cost_is_deterministic_from_the_three_levers(self) -> None:
         result = cost_impact(self.REPORT, 7.0, date(2026, 7, 1), 50, rate=150)
+        # 2 added FTE for the 17.4 weeks to the new date, plus today's 5 FTE for the 4.3 extension weeks:
+        # the added people are charged once, not again inside the extension.
         self.assertEqual(result["components"], {
-            "added_capacity_usd": 209143, "extension_usd": 180000, "budget_usd": 50000,
+            "added_capacity_usd": 209143, "extension_usd": 128571, "budget_usd": 50000,
         })
-        self.assertEqual((result["usd"], result["label"]), (439143, "+$439,143"))
+        self.assertEqual((result["usd"], result["label"]), (387714, "+$387,714"))
         self.assertEqual(result["rate_per_hour"], 150)
         self.assertEqual(result, cost_impact(self.REPORT, 7.0, date(2026, 7, 1), 50, rate=150))
+
+    def test_added_people_are_not_charged_twice_when_the_date_also_moves(self) -> None:
+        later_date = cost_impact(self.REPORT, 5.0, date(2026, 7, 1), 0, rate=150)["usd"]
+        both = cost_impact(self.REPORT, 7.0, date(2026, 7, 1), 0, rate=150)
+        # Both levers together cost the added people to the new date plus today's team for the extra weeks.
+        self.assertEqual(both["components"]["extension_usd"], later_date)
+        weeks_to_new_date = (date(2026, 7, 1) - date(2026, 3, 1)).days / 7
+        self.assertEqual(both["components"]["added_capacity_usd"], round(2 * 40 * weeks_to_new_date * 150))
+        # A smaller team only carries the people who stay.
+        smaller = cost_impact(self.REPORT, 4.0, date(2026, 7, 1), 0, rate=150)
+        self.assertEqual(smaller["components"]["extension_usd"], round(4 * 40 * (30 / 7) * 150))
 
     def test_no_change_costs_zero_and_scope_deferral_is_not_a_saving(self) -> None:
         result = cost_impact(self.REPORT, 5.0, date(2026, 6, 1), 0, rate=150)

@@ -9,6 +9,7 @@ from typing import Any
 
 from .ai_common import number_check_failure, unsupported_numbers
 from .llm import LLMError, complete, openai_configured, openai_model
+from .workflow import SLIP_DAYS_PER_POINT, slip_days
 
 
 MIN_TARGET_DAYS = 7
@@ -16,12 +17,17 @@ MAX_TARGET_DAYS = 1095
 MAX_INCREMENTAL_COST_K = 100_000
 SCOPE_LOAD_PER_POINT = 0.005
 CONFIDENCE_SENSITIVITY = 3.0
+# The date lever compares days to the new date with days to the current date. Near or past the current date that
+# denominator goes to zero, so it is never taken as less than one sprint.
+MIN_REMAINING_DAYS = 14
 CONFIDENCE_METHOD = (
     "Capacity-vs-load model anchored to the current forecast: capacity ratio = "
-    "(FTE ÷ current FTE) × (days to new date ÷ days to current date) ÷ remaining workload "
+    "(FTE ÷ current FTE) × (days to new date ÷ days to current date, at least 14) ÷ remaining workload "
     "(each deferred scope point removes 0.5% of load). Confidence moves on the log-odds "
     "scale with sensitivity 3, bounded to 5–95%."
 )
+# An AI on-time figure (or slip) further than this from the deterministic model is rejected, never shown or ranked.
+AI_MAX_GAP_POINTS = 15
 SYSTEM_NAMES = {
     "planview": "Planview",
     "azure_devops": "Azure DevOps",
@@ -76,37 +82,61 @@ def cost_impact(report: dict[str, Any], fte: float, target_date: date, cost_k: f
     """Deterministic estimated cost of a recovery scenario from its three levers.
 
     * Added capacity: extra FTE over today's allocation, for every week until the new date.
-    * Extension: the whole team carried for each week the date moves out.
+    * Extension: today's team (or the smaller new team) carried for each week the date moves out. Added FTE
+      are already charged for those weeks above, so they are not counted a second time.
     * Budget: the explicit spend lever (contractors, tooling), in thousands of dollars.
     Deferring scope is not counted as a saving. A mock blended rate is used, not real payroll data.
     """
     rate = blended_rate() if rate is None else rate
     as_of = date.fromisoformat(report["as_of"])
     current_target = date.fromisoformat(report["initiative"]["target_end"])
-    added_fte = max(0.0, fte - float(report["signals"]["allocated_fte"]))
+    current_fte = float(report["signals"]["allocated_fte"])
+    added_fte = max(0.0, fte - current_fte)
     weeks_remaining = max(0, (target_date - as_of).days) / 7
     extra_weeks = max(0, (target_date - current_target).days) / 7
     components = {
         "added_capacity_usd": round(added_fte * HOURS_PER_FTE_WEEK * weeks_remaining * rate),
-        "extension_usd": round(fte * HOURS_PER_FTE_WEEK * extra_weeks * rate),
+        "extension_usd": round(min(fte, current_fte) * HOURS_PER_FTE_WEEK * extra_weeks * rate),
         "budget_usd": round(cost_k * 1000),
     }
     total = sum(components.values())
     return {
         "usd": total, "label": format_usd(total), "rate_per_hour": rate, "components": components,
         "method": (
-            f"Added FTE × {HOURS_PER_FTE_WEEK} h × weeks to the new date, plus the team carried for each extra week, "
+            f"Added FTE × {HOURS_PER_FTE_WEEK} h × weeks to the new date, plus today's team carried for each extra week, "
             f"plus the budget lever, at a mock blended rate of ${rate:,.0f}/h."
         ),
     }
 
 
 def rank_scenarios(scenarios: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Order scenarios by predicted on-time chance (high first), then cost (low first), then date (early first)."""
+    """Order scenarios by on-time chance (high first), then cost (low first), then date (early first).
+
+    The on-time chance is the deterministic model check whenever a scenario has one, so an AI figure is shown
+    beside it but never decides the order.
+    """
     return sorted(
         scenarios,
-        key=lambda s: (-s["predicted_on_time_pct"], s["cost_impact"]["usd"], s["target_date"], s["id"]),
+        key=lambda s: (-s.get("model_check_pct", s["predicted_on_time_pct"]), s["cost_impact"]["usd"],
+                       s["target_date"], s["id"]),
     )
+
+
+def uncapped_capacity_confidence(report: dict[str, Any], fte: float, target_date: date, scope_defer_pct: int,
+                                 base_pct: float | None = None) -> float:
+    """The capacity-versus-load on-time % before rounding and the 5-95% bound (projected slip is read from it)."""
+    signals = report["signals"]
+    as_of = date.fromisoformat(report["as_of"])
+    current_target = date.fromisoformat(report["initiative"]["target_end"])
+    deferred_points = round(float(signals["unplanned_story_points"]) * scope_defer_pct / 100, 1)
+    base_confidence = float(report["workflow"]["stages"]["track"]["on_time_pct"] if base_pct is None else base_pct)
+    base_days = max(MIN_REMAINING_DAYS, (current_target - as_of).days)
+    base_fte = max(0.5, float(signals["allocated_fte"]))
+    workload = max(0.2, 1 - deferred_points * SCOPE_LOAD_PER_POINT)
+    capacity_ratio = (fte / base_fte) * (max(1, (target_date - as_of).days) / base_days) / workload
+    base_p = min(0.95, max(0.05, base_confidence / 100))
+    log_odds = math.log(base_p / (1 - base_p)) + CONFIDENCE_SENSITIVITY * math.log(capacity_ratio)
+    return 100 / (1 + math.exp(-log_odds))
 
 
 def capacity_confidence(report: dict[str, Any], fte: float, target_date: date, scope_defer_pct: int,
@@ -115,18 +145,8 @@ def capacity_confidence(report: dict[str, Any], fte: float, target_date: date, s
 
     The model is anchored to the TRACK forecast unless `base_pct` anchors it to another plan's on-time %.
     """
-    signals = report["signals"]
-    as_of = date.fromisoformat(report["as_of"])
-    current_target = date.fromisoformat(report["initiative"]["target_end"])
-    deferred_points = round(float(signals["unplanned_story_points"]) * scope_defer_pct / 100, 1)
-    base_confidence = float(report["workflow"]["stages"]["track"]["on_time_pct"] if base_pct is None else base_pct)
-    base_days = max(1, (current_target - as_of).days)
-    base_fte = max(0.5, float(signals["allocated_fte"]))
-    workload = max(0.2, 1 - deferred_points * SCOPE_LOAD_PER_POINT)
-    capacity_ratio = (fte / base_fte) * ((target_date - as_of).days / base_days) / workload
-    base_p = min(0.95, max(0.05, base_confidence / 100))
-    log_odds = math.log(base_p / (1 - base_p)) + CONFIDENCE_SENSITIVITY * math.log(capacity_ratio)
-    return round(max(5, min(95, 100 / (1 + math.exp(-log_odds)))))
+    pct = uncapped_capacity_confidence(report, fte, target_date, scope_defer_pct, base_pct)
+    return round(max(5, min(95, pct)))
 
 
 def preview_recovery_scenario(report: dict[str, Any], payload: object) -> dict[str, Any]:
@@ -176,6 +196,7 @@ def preview_recovery_scenario(report: dict[str, Any], payload: object) -> dict[s
     deferred_points = round(unplanned_points * scope_defer_pct / 100, 1)
     retained_points = round(unplanned_points - deferred_points, 1)
     confidence = capacity_confidence(report, fte, target_date, scope_defer_pct)
+    model_slip = slip_days(uncapped_capacity_confidence(report, fte, target_date, scope_defer_pct))
 
     target_updates = {
         "planview": {
@@ -211,6 +232,7 @@ def preview_recovery_scenario(report: dict[str, Any], payload: object) -> dict[s
         "incremental_cost_k": cost_k,
         "cost_impact": cost_impact(report, fte, target_date, cost_k),
         "confidence_pct": confidence,
+        "model_slip_days": model_slip,
         "confidence_method": CONFIDENCE_METHOD,
         "target_updates": [
             {
@@ -276,6 +298,23 @@ def _prediction_texts(prediction: dict[str, Any], *extra: str | None) -> list[st
             *prediction["actions"].values()]
 
 
+def ai_gap(prediction: dict[str, Any], model_pct: int, model_slip: int) -> str | None:
+    """Why an AI prediction strays too far from the deterministic model, or None when it stays within bounds.
+
+    The AI may differ from the capacity model, but by at most AI_MAX_GAP_POINTS on-time points and the slip days
+    those points are worth, so a model cannot move the figures (and the dollars read from them) without limit.
+    """
+    pct, slip = prediction["predicted_on_time_pct"], prediction["predicted_slip_days"]
+    if abs(pct - model_pct) > AI_MAX_GAP_POINTS:
+        return (f"The AI predicted {pct}% on-time, {abs(pct - model_pct)} points from the capacity model's "
+                f"{model_pct}% (at most {AI_MAX_GAP_POINTS} allowed).")
+    slip_limit = round(AI_MAX_GAP_POINTS * SLIP_DAYS_PER_POINT)
+    if abs(slip - model_slip) > slip_limit:
+        return (f"The AI predicted {slip} days of slip, {abs(slip - model_slip)} days from the capacity model's "
+                f"{model_slip} (at most {slip_limit} allowed).")
+    return None
+
+
 def _predicted_figures(prediction: dict[str, Any]) -> tuple[int, int]:
     """The prediction's own numbers, which its text may quote (never its text, which is what is checked)."""
     return prediction["predicted_on_time_pct"], prediction["predicted_slip_days"]
@@ -338,6 +377,7 @@ def _scenario_params(report: dict[str, Any], raw: dict[str, Any]) -> dict[str, A
         "scope_defer_pct": base["scope_defer_pct"], "incremental_cost_k": base["incremental_cost_k"],
         "cost_impact": base["cost_impact"],
         "model_check_pct": base["confidence_pct"],
+        "model_slip_days": base["model_slip_days"],
     }
 
 
@@ -358,7 +398,7 @@ def _rules_analysis(report: dict[str, Any], reason: dict[str, str] | None) -> di
         identifier, title, params = plans[option["id"]]
         params = _scenario_params(report, {**params, "target_date": initiative["target_end"]})
         confidence = params["model_check_pct"]
-        slip = max(0, round(base_slip * (100 - confidence) / max(1, 100 - base_conf)))
+        slip = params["model_slip_days"]
         scenarios.append({
             "id": identifier, "title": title, "summary": option["description"], **params,
             "predicted_on_time_pct": confidence, "predicted_slip_days": slip,
@@ -390,8 +430,6 @@ def _finish_portfolio_options(report: dict[str, Any], options: list[dict[str, An
     """Add scope share, slip, commentary, actions and the PI sprint plan; return the baseline/preempted plans."""
     from .backlog import compare_plans, plan_sprints
     from .portfolio import PREEMPT_SPRINTS, capacity_vector, planned_loss_hours
-    from .workflow import SLIP_DAYS_PER_POINT
-
     allocated = float(report["signals"]["allocated_fte"])
     backlog = (report.get("portfolio") or {}).get("backlog")
     plans: dict[str, Any] = {}
@@ -409,7 +447,9 @@ def _finish_portfolio_options(report: dict[str, Any], options: list[dict[str, An
         option["scope_defer_pct"] = (
             min(100, round(lever["deferred_hours"] / system_hours * 100)) if system_hours else 0
         )
-        option["predicted_slip_days"] = max(0, round((100 - option["predicted_on_time_pct"]) * SLIP_DAYS_PER_POINT))
+        option["predicted_slip_days"] = option.get(
+            "model_slip_days", slip_days(option["predicted_on_time_pct"]),
+        )
         option["commentary"] = (
             f"Covers {lever['reclaimed_hours']} of the {loss} h the P0 project takes in Sprints "
             f"{PREEMPT_SPRINTS[0]}-{PREEMPT_SPRINTS[1]}; {lever['residual_hours']} h stay uncovered. Confidence is the "
@@ -454,6 +494,20 @@ def _portfolio_mix(report: dict[str, Any], raw: object) -> tuple[dict[str, Any],
     return levers, plan, pct
 
 
+def _portfolio_mix_slip(report: dict[str, Any], levers: dict[str, Any], plan: dict[str, Any]) -> int:
+    """Projected slip of a tuned portfolio mix, read from its uncapped on-time %."""
+    from .portfolio import option_confidence, uncapped_option_confidence
+
+    when = date.fromisoformat(levers["target_date"])
+    base = _portfolio_base(report)
+    if levers["allocated_fte"] == report["signals"]["allocated_fte"] and when == date.fromisoformat(
+            report["initiative"]["target_end"]):
+        return slip_days(uncapped_option_confidence(base, plan))
+    return slip_days(uncapped_capacity_confidence(
+        report, levers["allocated_fte"], when, 0, option_confidence(base, plan),
+    ))
+
+
 def _custom_portfolio_option(report: dict[str, Any], raw_levers: object) -> dict[str, Any]:
     """A portfolio scenario for a tuned lever mix, finished exactly like the four fixed options."""
     from .portfolio import CUSTOM_OPTION, build_option
@@ -463,7 +517,7 @@ def _custom_portfolio_option(report: dict[str, Any], raw_levers: object) -> dict
     when = date.fromisoformat(levers["target_date"])
     option.update(
         allocated_fte=levers["allocated_fte"], target_date=levers["target_date"],
-        predicted_on_time_pct=pct, model_check_pct=pct,
+        predicted_on_time_pct=pct, model_check_pct=pct, model_slip_days=_portfolio_mix_slip(report, levers, plan),
         cost_impact=cost_impact(report, levers["allocated_fte"], when, option["incremental_cost_k"]),
     )
     weeks = round((when - date.fromisoformat(report["initiative"]["target_end"])).days / 7, 1)
@@ -598,9 +652,11 @@ def analyze_intervention(report: dict[str, Any], late_projects: list[dict[str, A
             and title and summary and params and prediction
             and not unsupported_numbers(_prediction_texts(prediction, title, summary), context, params,
                                         _predicted_figures(prediction))
+            and not ai_gap(prediction, params["model_check_pct"], params["model_slip_days"])
         ):
-            # A scenario outside capacity, date, scope, or budget limits, or whose text quotes numbers that are
-            # neither in the data nor in its own levers and prediction, is removed, never repaired.
+            # A scenario outside capacity, date, scope, or budget limits, whose text quotes numbers that are
+            # neither in the data nor in its own levers and prediction, or whose on-time % or slip strays too far
+            # from the capacity model, is removed, never repaired.
             dropped += 1
             continue
         seen.add(identifier)
@@ -639,25 +695,39 @@ def _rules_prediction(base: dict[str, Any], report: dict[str, Any]) -> dict[str,
     confidence = base["confidence_pct"]
     return {
         "predicted_on_time_pct": confidence,
-        "predicted_slip_days": max(0, round(track["projected_slip_days"] * (100 - confidence) / max(1, 100 - track["on_time_pct"]))),
+        "predicted_slip_days": base["model_slip_days"],
         "commentary": base["confidence_method"],
         "trade_offs": [], "risks": [], "actions": dict(report["workflow"]["stages"]["intervene"]["actions"]),
     }
 
 
-def predict_scenario(report: dict[str, Any], payload: object, late_projects: list[dict[str, Any]]) -> dict[str, Any]:
-    """Validate a what-if, then let the AI predict its outcome (echoed predictions are reused, not re-asked)."""
+SCENARIO_LEVERS = ("allocated_fte", "target_date", "scope_defer_pct", "incremental_cost_k")
+
+
+def prediction_record(result: dict[str, Any]) -> dict[str, Any]:
+    """What the server keeps of a prediction it showed: the levers it was for and the prediction with its source."""
+    return {"levers": {key: result[key] for key in SCENARIO_LEVERS}, "prediction": result["prediction"]}
+
+
+def predict_scenario(report: dict[str, Any], payload: object, late_projects: list[dict[str, Any]],
+                     stored_prediction: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Validate a what-if, then let the AI predict its outcome.
+
+    A prediction the server already made and stored (`stored_prediction`, found by the id the browser sent back) is
+    reused, not re-asked, but only for the same levers. A prediction echoed by the browser is never accepted.
+    """
     if isinstance(payload, dict) and payload.get("portfolio_option"):
         return predict_portfolio_scenario(report, payload)
     base = preview_recovery_scenario(report, payload)
-    echoed = payload.get("prediction") if isinstance(payload, dict) else None
-    if echoed is not None:
-        prediction = validate_prediction(echoed)
-        if prediction is None:
-            raise ValueError("The supplied prediction is invalid.")
-        source = "llm" if echoed.get("source") == "llm" else "rules"
-        model = _text(echoed.get("model"), 60) if source == "llm" else None
-        return _overlay(base, prediction, source, model, None)
+    if isinstance(payload, dict) and payload.get("prediction") is not None:
+        raise ValueError("Send the prediction_id the preview returned, not the prediction itself.")
+    if stored_prediction is not None:
+        stored = stored_prediction.get("prediction") if isinstance(stored_prediction, dict) else None
+        prediction = validate_prediction(stored)
+        if prediction is None or stored_prediction.get("levers") != {key: base[key] for key in SCENARIO_LEVERS}:
+            raise ValueError("The scenario changed since it was predicted; preview it again before applying.")
+        source = stored.get("source") if stored.get("source") in ("llm", "rules", "portfolio_rules") else "rules"
+        return _overlay(base, prediction, source, stored.get("model"), stored.get("fallback_reason"))
     params = {key: base[key] for key in ("allocated_fte", "target_date", "scope_defer_pct", "incremental_cost_k")}
     context = _context(report, late_projects)
     data, reason = _llm_json([
@@ -680,8 +750,11 @@ def predict_scenario(report: dict[str, Any], payload: object, late_projects: lis
     if prediction is not None:
         unmatched = unsupported_numbers(_prediction_texts(prediction), context, params, base["confidence_pct"],
                                         _predicted_figures(prediction))
+        gap = ai_gap(prediction, base["confidence_pct"], base["model_slip_days"])
         if unmatched:
             prediction, reason = None, number_check_failure(unmatched)
+        elif gap:
+            prediction, reason = None, {"code": "out_of_bounds", "detail": gap}
     if prediction is None:
         reason = reason or {"code": "invalid_response", "detail": "The prediction did not pass validation."}
         return _overlay(base, _rules_prediction(base, report), "rules", None, reason)

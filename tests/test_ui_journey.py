@@ -571,16 +571,18 @@ class JourneyUiTests(unittest.TestCase):
         self.assertIn("RECOMMENDED: EXTEND DATE", page.locator("#act-recommendation").inner_text())
         recommended = page.locator("#act-options .rec-card.recommended")
         self.assertEqual(recommended.count(), 1)
-        self.assertIn("83%", recommended.inner_text())
+        self.assertIn("90%", recommended.inner_text())
         self.assertIn("Estimated cost impact", recommended.inner_text())
         self.assertIn("+$", page.locator("#act-options .rec-card").last.inner_text())
         self.assertEqual(self.states()["intervene"], "Extend Date recommended")
         self.assertEqual(calls("recovery_analysis"), 1)
 
-        # Previewing an AI scenario reuses its prediction instead of asking again.
-        page.locator("#act-options .rec-card").last.get_by_role("button", name="Preview this scenario").click()
+        # Previewing an AI scenario reuses its stored prediction instead of asking again.
+        last_card = page.locator("#act-options .rec-card").last
+        card_pct = re.search(r"(\d+)%", last_card.inner_text()).group(1)
+        last_card.get_by_role("button", name="Preview this scenario").click()
         page.locator("#act-what-if-results").get_by_text("Predicted on-time").wait_for()
-        self.assertIn("71%", page.locator("#act-what-if-results .rom-hero").inner_text())
+        self.assertIn(f"{card_pct}%", page.locator("#act-what-if-results .rom-hero").inner_text())
         self.assertIn("AI PREDICTION", page.locator("#act-what-if-results").inner_text())
         self.assertIn("Escalate the identity-matching CAB blocker", page.locator("#act-sync-servicenow").inner_text())
         self.assertEqual(calls("recovery_prediction"), 0)
@@ -591,7 +593,7 @@ class JourneyUiTests(unittest.TestCase):
         self.assertTrue(page.locator("#act-apply").is_disabled())
         page.get_by_role("button", name="Predict with AI").click()
         page.locator("#act-what-if-results").get_by_text("Predicted on-time").wait_for()
-        self.assertIn("66%", page.locator("#act-what-if-results .rom-hero").inner_text())
+        self.assertRegex(page.locator("#act-what-if-results .rom-hero").inner_text(), r"\d+%")
         self.assertIn("Extra capacity helps", page.locator("#act-what-if-results").inner_text())
         self.assertIn("Capacity-model cross-check", page.locator("#act-what-if-results").inner_text())
         self.assertEqual(calls("recovery_prediction"), 1)

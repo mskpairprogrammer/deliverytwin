@@ -128,9 +128,13 @@ def handle_post(route: str, payload: dict[str, Any], connection: Connection) -> 
         if not isinstance(kind, str):
             raise ValueError("An event kind is required.")
         return {"simulated": True, **inject_event(connection, kind)}
+    from .issued import from_request
     from .pack import build_pack
 
-    pack = build_pack(connection, payload.get("review"))
+    # Only the review the server produced (found by its id) goes in the pack, so its text, verdict and model name
+    # cannot be edited in the browser.
+    review, _review_id = from_request(connection, payload, "review")
+    pack = build_pack(connection, review)
     if pack is None:
         raise BaselineRequired()
     return pack

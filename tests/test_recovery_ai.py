@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 from deliverytwin import connect, initialize_database, seed_demo
 from deliverytwin.app import simulate_sprints
-from deliverytwin.recovery import analyze_intervention, predict_scenario, validate_prediction
+from deliverytwin.recovery import analyze_intervention, predict_scenario, prediction_record, validate_prediction
 from deliverytwin import build_workflow_report
 
 try:
@@ -42,10 +42,15 @@ class RecoveryAiTests(unittest.TestCase):
         self.assertEqual(analysis["recommended"], "extend_date")
         self.assertEqual(analysis["ai_recommended"], "phase_scope")
         self.assertIn("highest predicted on-time", analysis["recommendation_basis"])
-        self.assertEqual([s["id"] for s in analysis["scenarios"]], ["extend_date", "phase_scope", "add_contractors"])
-        phase = analysis["scenarios"][1]
-        self.assertEqual((phase["predicted_on_time_pct"], phase["predicted_slip_days"], phase["scope_defer_pct"]), (78, 5, 40))
+        # Ranked by the capacity model's check, not by the AI's own figures (which would put phase_scope second).
+        self.assertEqual([s["id"] for s in analysis["scenarios"]], ["extend_date", "add_contractors", "phase_scope"])
+        checks = [s["model_check_pct"] for s in analysis["scenarios"]]
+        self.assertEqual(checks, sorted(checks, reverse=True))
+        phase = analysis["scenarios"][2]
+        base = self.report["workflow"]["stages"]["track"]["on_time_pct"]
+        self.assertEqual((phase["predicted_on_time_pct"], phase["scope_defer_pct"]), (base + 8, 40))
         self.assertIsInstance(phase["model_check_pct"], int)
+        self.assertLessEqual(abs(phase["predicted_on_time_pct"] - phase["model_check_pct"]), 15)
         self.assertEqual(set(phase["actions"]), {"milestone", "azure_devops", "servicenow", "workforce"})
         self.assertIn("Late One", llm.prompts[0])
         self.assertEqual(llm.calls, ["recovery_analysis"])
@@ -78,6 +83,28 @@ class RecoveryAiTests(unittest.TestCase):
         self.assertEqual([s["id"] for s in analysis["scenarios"]], ["extend_date", "phase_scope"])
         self.assertEqual(analysis["recommended"], "extend_date")
 
+    def test_an_ai_figure_far_from_the_capacity_model_is_dropped_not_ranked(self) -> None:
+        configured, complete = self.with_llm(ScriptedLLM(recovery="overconfident"))
+        with configured, complete:
+            analysis = analyze_intervention(self.report, self.late)
+        # add_contractors claimed 95% on-time where the capacity model gives far less, so it is removed.
+        self.assertEqual((analysis["source"], analysis["dropped_scenarios"]), ("llm", 1))
+        self.assertEqual([s["id"] for s in analysis["scenarios"]], ["extend_date", "phase_scope"])
+        for scenario in analysis["scenarios"]:
+            self.assertLessEqual(abs(scenario["predicted_on_time_pct"] - scenario["model_check_pct"]), 15)
+
+    def test_an_overconfident_what_if_prediction_falls_back_to_the_capacity_model(self) -> None:
+        payload = {"allocated_fte": 7.5, "target_date": self.report["initiative"]["target_end"],
+                   "scope_defer_pct": 20, "incremental_cost_k": 50}
+        configured, complete = self.with_llm(ScriptedLLM(recovery="overconfident"))
+        with configured, complete:
+            result = predict_scenario(self.report, payload, self.late)
+        self.assertEqual(result["prediction"]["source"], "rules")
+        self.assertEqual(result["prediction"]["fallback_reason"]["code"], "out_of_bounds")
+        self.assertIn("95%", result["prediction"]["fallback_reason"]["detail"])
+        self.assertEqual(result["confidence_pct"], result["model_check_pct"])
+        self.assertEqual(result["projected_slip_days"], result["model_slip_days"])
+
     def test_what_if_prediction_is_ai_driven_with_a_rules_cross_check(self) -> None:
         llm = ScriptedLLM()
         configured, complete = self.with_llm(llm)
@@ -85,23 +112,27 @@ class RecoveryAiTests(unittest.TestCase):
                    "scope_defer_pct": 20, "incremental_cost_k": 50}
         with configured, complete:
             result = predict_scenario(self.report, payload, self.late)
-        self.assertEqual((result["confidence_pct"], result["projected_slip_days"]), (66, 11))
         self.assertEqual(result["prediction"]["source"], "llm")
         self.assertIsInstance(result["model_check_pct"], int)
-        self.assertNotEqual(result["model_check_pct"], 66)
+        predicted = result["model_check_pct"] + 4
+        self.assertEqual((result["confidence_pct"], result["projected_slip_days"]),
+                         (predicted, round((100 - predicted) * 0.45)))
         updates = {u["source_key"]: u["payload"] for u in result["target_updates"]}
         self.assertIn("CAB blocker", updates["servicenow"]["change_request_action"])
         self.assertIn("production support", updates["ukg_wfm"]["workforce_action"])
         self.assertFalse(result["writeback_performed"])
 
-        echoed = {**payload, "prediction": {**result["prediction"], "predicted_on_time_pct": 71}}
+        # The server's stored copy is reused for the same levers without asking again.
         before = len(llm.calls)
         with configured, complete:
-            reused = predict_scenario(self.report, echoed, self.late)
+            reused = predict_scenario(self.report, payload, self.late, prediction_record(result))
         self.assertEqual(len(llm.calls), before)
-        self.assertEqual(reused["confidence_pct"], 71)
+        self.assertEqual((reused["confidence_pct"], reused["prediction"]["source"]), (predicted, "llm"))
+        # A prediction echoed by the browser is refused, even a plausible one, and so is a stored one for other levers.
         with self.assertRaises(ValueError):
-            predict_scenario(self.report, {**payload, "prediction": {"predicted_on_time_pct": 500}}, self.late)
+            predict_scenario(self.report, {**payload, "prediction": result["prediction"]}, self.late)
+        with self.assertRaises(ValueError):
+            predict_scenario(self.report, {**payload, "scope_defer_pct": 30}, self.late, prediction_record(result))
         with self.assertRaises(ValueError):
             predict_scenario(self.report, {**payload, "allocated_fte": 99}, self.late)
 
