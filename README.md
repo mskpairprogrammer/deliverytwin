@@ -3,6 +3,8 @@ https://github.com/user-attachments/assets/0b13533f-0dc8-4d47-a9d4-8dee76a44e38
 
 # Delivery Twin
 
+[![Tests](https://github.com/mskpairprogrammer/deliverytwin/actions/workflows/tests.yml/badge.svg)](https://github.com/mskpairprogrammer/deliverytwin/actions/workflows/tests.yml)
+
 **A delivery copilot that turns a project request into a commitment you can defend, then helps keep it.**
 Delivery Twin estimates from similar completed projects, checks the commitment against real capacity,
 watches delivery signals, and proposes recovery plans. The AI does the analysis, code does the math, and a person
